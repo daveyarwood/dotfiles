@@ -55,6 +55,12 @@ function vr
   end
 end
 
+# Open a file and jump to a random line in it. `rand()` is auto-seeded, so each
+# invocation lands somewhere different; `line("$")` is the last line.
+function jump-to-random-line -d "Open a file at a random line"
+  vim +'call cursor(rand() % line("$") + 1, 1)' $argv
+end
+
 # NB: lazy.nvim defers registering the `:Lazy` command until VeryLazy, so a
 # plain `vim "+Lazy sync"` fails with "Not an editor command: Lazy". Running
 # headless makes lazy register the command eagerly; the bang makes nvim wait
