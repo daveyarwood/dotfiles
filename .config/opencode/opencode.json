@@ -1,4 +1,16 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "instructions": ["~/.dotfiles/.agents/conventions.md"]
+  "instructions": [
+    "~/.dotfiles/.agents/conventions.md"
+  ],
+  "mcp": {
+    "reclaim": {
+      "type": "remote",
+      "url": "https://mcp.reclaim.ai",
+      "headers": {
+        "Authorization": "Bearer {env:RECLAIM_API_KEY}"
+      },
+      "oauth": false
+    }
+  }
 }
