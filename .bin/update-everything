@@ -75,6 +75,14 @@ section "npm global packages"
 # Advance a package a major deliberately with `npm install -g <pkg>@latest`.
 step "npm update -g" npm update -g
 
+# `npm update -g` can bump Playwright, whose pinned browser build then goes
+# stale and breaks every Playwright script until the matching browser is
+# downloaded. Installing is a fast no-op when it already matches.
+if command -v playwright >/dev/null 2>&1; then
+  section "playwright browsers"
+  step "playwright install chromium" playwright install chromium
+fi
+
 section "pipx"
 step "pipx upgrade-all" pipx upgrade-all
 
