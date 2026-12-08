@@ -8,6 +8,11 @@ the record of the last successful post and stays quiet when it matches.
   --check   list the saves found and say which is newest, post nothing
   --force   send even when the file has not changed
   --watch [SECONDS]  keep running and send each new save, default 20 seconds
+  --farm NAME  only the slot whose farm is NAME, when the machine holds several
+
+A machine can hold several farms. The slot folder is named after the farmer, not
+the farm, so --farm matches the farm name stored in the save itself and leaves
+every other slot alone, in --check, in a plain send and in --watch alike.
 
 `--watch` is the way to play: start it before a session and every save reaches
 Hermes within one poll of the file changing, which is far quicker than cron's
@@ -26,7 +31,8 @@ with the flatpak, snap and Steam compat copies checked as well, and under
 has the save, so a machine with no save in it is a normal result and the check
 says so rather than failing.
 
-Usage: stardew-save [--check|--force]
+Usage: stardew-save [--check|--force] [--farm NAME]
+       stardew-save --watch [SECONDS] [--farm NAME]
 """
 
 import base64
@@ -42,6 +48,7 @@ import sys
 import time
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ElementTree
 
 ENV_FILE = os.path.expanduser("~/.config/stardew-save/env")
 STATE_FILE = os.path.expanduser("~/.config/stardew-save/state.json")
@@ -72,11 +79,26 @@ def save_roots():
     return roots
 
 
-def newest_save():
-    """The newest save file and the folder it sits in, or (None, None, roots)."""
-    roots = save_roots()
-    best = None
-    for root in roots:
+def farm_name(folder):
+    """The farm name for a slot, read from SaveGameInfo or the save file."""
+    for name in ("SaveGameInfo", os.path.basename(folder)):
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            root = ElementTree.parse(path).getroot()
+        except (ElementTree.ParseError, OSError):
+            continue
+        for element in root.iter():
+            if element.tag.rsplit("}", 1)[-1].lower() == "farmname":
+                return (element.text or "").strip()
+    return None
+
+
+def slots():
+    """Every save on this machine: (path, slot, mtime, size, farm)."""
+    found = []
+    for root in save_roots():
         if not os.path.isdir(root):
             continue
         # One folder per slot, named <Farmer>_<id>, holding <Farmer>_<id> and
@@ -89,11 +111,26 @@ def newest_save():
             if not os.path.isfile(path):
                 continue
             stat = os.stat(path)
-            if best is None or stat.st_mtime > best[2]:
-                best = (path, slot, stat.st_mtime, stat.st_size)
-    if best is None:
-        return None, None, roots
-    return best[0], best[1], roots
+            found.append((path, slot, stat.st_mtime, stat.st_size, farm_name(folder)))
+    return found
+
+
+def newest_save(farm=None):
+    """The newest save, of one farm if asked, or None."""
+    found = slots()
+    if farm is not None:
+        found = [entry for entry in found if entry[4] == farm]
+    if not found:
+        return None
+    return max(found, key=lambda entry: entry[2])
+
+
+def describe_farms():
+    """The farms on this machine, for a name that matched none of them."""
+    lines = []
+    for path, slot, mtime, size, name in slots():
+        lines.append("  {}  ({})".format(slot, name or "farm name unreadable"))
+    return lines
 
 
 def load_env():
@@ -144,35 +181,46 @@ def post(env, payload):
         return response.status, response.read().decode("utf-8", "replace")[:200]
 
 
-def check():
-    path, slot, roots = newest_save()
-    if path is None:
+def check(farm=None):
+    save = newest_save(farm)
+    if save is None:
+        if farm is not None:
+            print("no save for farm {!r} on this machine. Slots found:".format(farm))
+            for line in describe_farms():
+                print(line)
+            return 1
         print("no save found. Looked in:")
-        for root in roots:
+        for root in save_roots():
             print("  " + root)
         print("In multiplayer only the host's machine has the save.")
         return 1
-    stat = os.stat(path)
+    path, slot, mtime, size, name = save
     print("save:  " + path)
     print("slot:  " + slot)
-    print("size:  {} bytes".format(stat.st_size))
-    print("saved: " + datetime.datetime.fromtimestamp(stat.st_mtime).isoformat())
+    print("farm:  " + (name or "unreadable"))
+    print("size:  {} bytes".format(size))
+    print("saved: " + datetime.datetime.fromtimestamp(mtime).isoformat())
     state = load_state()
-    if state.get("path") == path and state.get("mtime") == stat.st_mtime:
+    if state.get("path") == path and state.get("mtime") == mtime:
         print("state: already sent")
     else:
         print("state: not sent since this file was written")
     return 0
 
 
-def send(force):
-    path, slot, roots = newest_save()
-    if path is None:
-        print("no save found; looked in " + ", ".join(roots))
+def send(farm, force):
+    save = newest_save(farm)
+    if save is None:
+        if farm is not None:
+            print("no save for farm " + farm + "; slots found:")
+            for line in describe_farms():
+                print(line)
+            return 1
+        print("no save found; looked in " + ", ".join(save_roots()))
         return 1
-    stat = os.stat(path)
+    path, slot, mtime, size, name = save
     state = load_state()
-    if not force and state.get("path") == path and state.get("mtime") == stat.st_mtime:
+    if not force and state.get("path") == path and state.get("mtime") == mtime:
         print("unchanged since the last send: " + slot)
         return 0
 
@@ -184,11 +232,12 @@ def send(force):
 
     payload = {
         "save_name": slot,
+        "farm": name,
         "game_date": None,
         "source": os.uname().nodename if hasattr(os, "uname") else "laptop",
         "sha256": hashlib.sha256(data).hexdigest(),
         "bytes": len(data),
-        "saved_at": datetime.datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(),
+        "saved_at": datetime.datetime.fromtimestamp(mtime).astimezone().isoformat(),
         "save_gzip_b64": base64.b64encode(gzip.compress(data, 9)).decode(),
     }
     try:
@@ -207,7 +256,7 @@ def send(force):
     return 0
 
 
-def watch(seconds):
+def watch(seconds, farm):
     """Poll the save file and send each new one, so a night's play arrives as it happens."""
     print("watching for a new save every {}s; ctrl-c to stop".format(seconds))
 
@@ -217,21 +266,25 @@ def watch(seconds):
     # SIGTERM is what a service manager sends on stop; treat it like ctrl-c.
     signal.signal(signal.SIGTERM, stop)
     sent_key = None
-    reported_roots = None
+    reported = None
     try:
         while True:
-            path, slot, roots = newest_save()
-            if path is None:
+            save = newest_save(farm)
+            if save is None:
                 # The game may not have written a save yet; say so once, then wait.
-                if roots != reported_roots:
-                    print("no save found; looked in " + ", ".join(roots))
-                    reported_roots = roots
+                if farm is not None:
+                    message = "no save for farm " + farm + "; slots found:"
+                    message += "\n" + "\n".join(describe_farms())
+                else:
+                    message = "no save found; looked in " + ", ".join(save_roots())
+                if message != reported:
+                    print(message)
+                    reported = message
             else:
-                stat = os.stat(path)
-                key = (path, stat.st_mtime)
+                key = (save[0], save[2])
                 # Only a successful send advances the mark, so a failed post is
                 # retried on the next poll instead of being skipped for the night.
-                if key != sent_key and send(force=False) == 0:
+                if key != sent_key and send(farm, force=False) == 0:
                     sent_key = key
             time.sleep(seconds)
     except KeyboardInterrupt:
@@ -241,12 +294,19 @@ def watch(seconds):
 
 if __name__ == "__main__":
     arguments = sys.argv[1:]
+    farm = None
+    if "--farm" in arguments:
+        index = arguments.index("--farm")
+        if index + 1 >= len(arguments) or arguments[index + 1].startswith("--"):
+            sys.exit("--farm needs a farm name, as the save spells it, e.g. --farm fazendinha")
+        farm = arguments[index + 1]
+        del arguments[index:index + 2]
     if "--check" in arguments:
-        sys.exit(check())
+        sys.exit(check(farm))
     if "--watch" in arguments:
         index = arguments.index("--watch")
         interval = WATCH_SECONDS
         if index + 1 < len(arguments) and arguments[index + 1].isdigit():
             interval = max(5, int(arguments[index + 1]))
-        sys.exit(watch(interval))
-    sys.exit(send(force="--force" in arguments))
+        sys.exit(watch(interval, farm))
+    sys.exit(send(farm, force="--force" in arguments))
