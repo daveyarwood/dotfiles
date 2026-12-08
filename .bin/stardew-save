@@ -10,9 +10,10 @@ the record of the last successful post and stays quiet when it matches.
   --watch [SECONDS]  keep running and send each new save, default 20 seconds
   --farm NAME  only the slot whose farm is NAME, when the machine holds several
 
-A machine can hold several farms. The slot folder is named after the farmer, not
-the farm, so --farm matches the farm name stored in the save itself and leaves
-every other slot alone, in --check, in a plain send and in --watch alike.
+A machine can hold several farms. The slot folder is the farm name with
+everything but letters and digits removed, so `--farm` takes the name as the
+game spells it and, failing that, the name as it appears in the folder. Every
+other slot is left alone, in `--check`, in a plain send and in `--watch` alike.
 
 `--watch` is the way to play: start it before a session and every save reaches
 Hermes within one poll of the file changing, which is far quicker than cron's
@@ -25,7 +26,9 @@ which stores the save for the farm digest. The secret is read from
     STARDEW_SAVE_URL=https://<dashboard host>/webhooks/stardew-save
     STARDEW_SAVE_SECRET=<the route secret>
 
-Saves are XML. They live under ~/.config/StardewValley/Saves on Linux and macOS,
+Saves are XML. The game writes a UTF-8 BOM at the front and some platforms
+write the same XML through a zlib stream, so the send accepts both shapes. They
+live under ~/.config/StardewValley/Saves on Linux and macOS,
 with the flatpak, snap and Steam compat copies checked as well, and under
 %APPDATA%\\StardewValley\\Saves on Windows. In multiplayer only the host's machine
 has the save, so a machine with no save in it is a normal result and the check
@@ -49,6 +52,7 @@ import time
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ElementTree
+import zlib
 
 ENV_FILE = os.path.expanduser("~/.config/stardew-save/env")
 STATE_FILE = os.path.expanduser("~/.config/stardew-save/state.json")
@@ -77,6 +81,11 @@ def save_roots():
     if appdata:
         roots.insert(0, os.path.join(appdata, "StardewValley", "Saves"))
     return roots
+
+
+def folder_name(name):
+    """The save folder name the game gives a farm: only letters and digits stay."""
+    return "".join(character for character in name if character.isalnum())
 
 
 def farm_name(folder):
@@ -115,11 +124,33 @@ def slots():
     return found
 
 
+def farm_matches(name, farm, folder=False):
+    """Whether a slot's farm name is the one asked for.
+
+    With folder set, the comparison uses the alphanumeric-only form the game
+    puts in the save folder, so `--farm fazendinha` finds a farm named
+    `fazendinha<`.
+    """
+    if name is None:
+        return False
+    if folder:
+        wanted = folder_name(farm)
+        return bool(wanted) and folder_name(name) == wanted
+    return name == farm
+
+
 def newest_save(farm=None):
-    """The newest save, of one farm if asked, or None."""
+    """The newest save, of one farm if asked, or None.
+
+    The exact name is tried first; if nothing carries it, the folder form is
+    tried so a name with punctuation still matches the folder on disk.
+    """
     found = slots()
     if farm is not None:
-        found = [entry for entry in found if entry[4] == farm]
+        matches = [entry for entry in found if farm_matches(entry[4], farm)]
+        if not matches:
+            matches = [entry for entry in found if farm_matches(entry[4], farm, folder=True)]
+        found = matches
     if not found:
         return None
     return max(found, key=lambda entry: entry[2])
@@ -208,6 +239,22 @@ def check(farm=None):
     return 0
 
 
+def save_data(path):
+    """The save as the XML the game wrote, whatever wrapper the file has.
+
+    The game writes plain XML with a UTF-8 BOM, and some platforms write the
+    same XML through a zlib stream that starts with 0x78. Both load in the game;
+    both should reach Hermes as XML.
+    """
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if data[:1] == b"\x78":
+        data = zlib.decompress(data)
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    return data
+
+
 def send(farm, force):
     save = newest_save(farm)
     if save is None:
@@ -224,8 +271,11 @@ def send(farm, force):
         print("unchanged since the last send: " + slot)
         return 0
 
-    with open(path, "rb") as handle:
-        data = handle.read()
+    try:
+        data = save_data(path)
+    except (OSError, zlib.error):
+        print("not a readable save, refusing to send: " + path)
+        return 1
     if not data.lstrip().startswith(b"<"):
         print("not XML, refusing to send: " + path)
         return 1
