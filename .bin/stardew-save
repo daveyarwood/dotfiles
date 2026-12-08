@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Send the newest Stardew Valley save to the farm advisor.
+
+The game writes one save file per slot when the day ends, so an unchanged file
+means nothing has happened since the last send. This compares the file against
+the record of the last successful post and stays quiet when it matches.
+
+  --check   list the saves found and say which is newest, post nothing
+  --force   send even when the file has not changed
+
+The other end is the `stardew-save` webhook route in the Hermes Stardew setup,
+which stores the save for the farm digest. The secret is read from
+~/.config/stardew-save/env, which is not in this repo:
+
+    STARDEW_SAVE_URL=https://<dashboard host>/webhooks/stardew-save
+    STARDEW_SAVE_SECRET=<the route secret>
+
+Saves are XML. They live under ~/.config/StardewValley/Saves on Linux and macOS,
+with the flatpak, snap and Steam compat copies checked as well, and under
+%APPDATA%\\StardewValley\\Saves on Windows. In multiplayer only the host's machine
+has the save, so a machine with no save in it is a normal result and the check
+says so rather than failing.
+
+Usage: stardew-save [--check|--force]
+"""
+
+import base64
+import datetime
+import glob
+import gzip
+import hashlib
+import hmac
+import json
+import os
+import sys
+import time
+import urllib.request
+import uuid
+
+ENV_FILE = os.path.expanduser("~/.config/stardew-save/env")
+STATE_FILE = os.path.expanduser("~/.config/stardew-save/state.json")
+POST_TIMEOUT = 60
+
+# Where the game keeps saves, per platform and per launcher. The first entry is
+# the plain install path on both Linux and macOS.
+SAVE_ROOTS = (
+    "~/.config/StardewValley/Saves",
+    "~/.var/app/com.valvesoftware.Steam/.config/StardewValley/Saves",
+    "~/snap/stardew-valley/common/.config/StardewValley/Saves",
+    "~/.var/app/com.heroicgameslauncher.hgl/config/StardewValley/Saves",
+    "~/.local/share/Steam/steamapps/compatdata/413150/pfx/drive_c/users/steamuser/"
+    "AppData/Roaming/StardewValley/Saves",
+)
+
+
+def save_roots():
+    """Every save directory on this machine, with a caller-supplied override."""
+    override = os.environ.get("STARDEW_SAVES_DIR")
+    if override:
+        return [os.path.expanduser(override)]
+    roots = [os.path.expanduser(root) for root in SAVE_ROOTS]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        roots.insert(0, os.path.join(appdata, "StardewValley", "Saves"))
+    return roots
+
+
+def newest_save():
+    """The newest save file and the folder it sits in, or (None, None, roots)."""
+    roots = save_roots()
+    best = None
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        # One folder per slot, named <Farmer>_<id>, holding <Farmer>_<id> and
+        # SaveGameInfo. The extensionless file is the save.
+        for folder in sorted(glob.glob(os.path.join(root, "*"))):
+            if not os.path.isdir(folder):
+                continue
+            slot = os.path.basename(folder)
+            path = os.path.join(folder, slot)
+            if not os.path.isfile(path):
+                continue
+            stat = os.stat(path)
+            if best is None or stat.st_mtime > best[2]:
+                best = (path, slot, stat.st_mtime, stat.st_size)
+    if best is None:
+        return None, None, roots
+    return best[0], best[1], roots
+
+
+def load_env():
+    env = {}
+    with open(ENV_FILE) as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            env[key.strip()] = value.strip().strip('"').strip("'")
+    return env
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as handle:
+            state = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    with open(STATE_FILE + ".tmp", "w") as handle:
+        json.dump(state, handle, indent=1)
+    os.replace(STATE_FILE + ".tmp", STATE_FILE)
+
+
+def post(env, payload):
+    """POST one save with a Standard Webhooks signature (HMAC over id.ts.body)."""
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    message_id = uuid.uuid4().hex
+    timestamp = str(int(time.time()))
+    signed = "{}.{}.".format(message_id, timestamp).encode() + body
+    signature = base64.b64encode(
+        hmac.new(env.get("STARDEW_SAVE_SECRET", "").encode(), signed,
+                 hashlib.sha256).digest()).decode()
+    request = urllib.request.Request(env["STARDEW_SAVE_URL"], data=body, headers={
+        "Content-Type": "application/json",
+        "webhook-id": message_id,
+        "webhook-timestamp": timestamp,
+        "webhook-signature": "v1," + signature,
+        "User-Agent": "stardew-save/1.0",
+    })
+    with urllib.request.urlopen(request, timeout=POST_TIMEOUT) as response:
+        return response.status, response.read().decode("utf-8", "replace")[:200]
+
+
+def check():
+    path, slot, roots = newest_save()
+    if path is None:
+        print("no save found. Looked in:")
+        for root in roots:
+            print("  " + root)
+        print("In multiplayer only the host's machine has the save.")
+        return 1
+    stat = os.stat(path)
+    print("save:  " + path)
+    print("slot:  " + slot)
+    print("size:  {} bytes".format(stat.st_size))
+    print("saved: " + datetime.datetime.fromtimestamp(stat.st_mtime).isoformat())
+    state = load_state()
+    if state.get("path") == path and state.get("mtime") == stat.st_mtime:
+        print("state: already sent")
+    else:
+        print("state: not sent since this file was written")
+    return 0
+
+
+def send(force):
+    path, slot, roots = newest_save()
+    if path is None:
+        print("no save found; looked in " + ", ".join(roots))
+        return 1
+    stat = os.stat(path)
+    state = load_state()
+    if not force and state.get("path") == path and state.get("mtime") == stat.st_mtime:
+        print("unchanged since the last send: " + slot)
+        return 0
+
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if not data.lstrip().startswith(b"<"):
+        print("not XML, refusing to send: " + path)
+        return 1
+
+    payload = {
+        "save_name": slot,
+        "game_date": None,
+        "source": os.uname().nodename if hasattr(os, "uname") else "laptop",
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "bytes": len(data),
+        "saved_at": datetime.datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(),
+        "save_gzip_b64": base64.b64encode(gzip.compress(data, 9)).decode(),
+    }
+    try:
+        status, body = post(load_env(), payload)
+    except Exception as exc:  # one line on failure, not a traceback
+        print("{} error: {}: {}".format(datetime.datetime.now().isoformat(),
+                                        type(exc).__name__, exc))
+        return 1
+    if not 200 <= status < 300:
+        print("{} status={} {}".format(datetime.datetime.now().isoformat(), status, body))
+        return 1
+    save_state({"path": path, "mtime": stat.st_mtime, "size": stat.st_size,
+                "sha256": payload["sha256"], "sent_at": payload["saved_at"]})
+    print("{} sent {} ({} bytes raw, {} as gzip)".format(
+        payload["saved_at"], slot, len(data), len(payload["save_gzip_b64"])))
+    return 0
+
+
+if __name__ == "__main__":
+    arguments = sys.argv[1:]
+    if "--check" in arguments:
+        sys.exit(check())
+    sys.exit(send(force="--force" in arguments))
