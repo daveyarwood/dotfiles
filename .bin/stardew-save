@@ -7,7 +7,7 @@ the record of the last successful post and stays quiet when it matches.
 
   --check   list the saves found and say which is newest, post nothing
   --force   send even when the file has not changed
-  --watch [SECONDS]  keep running and send each new save, default 20 seconds
+  --watch [SECONDS]  keep running and send each new save as the file changes
   --farm NAME  only the slot whose farm is NAME, when the machine holds several
 
 A machine can hold several farms. The slot folder is the farm name with
@@ -15,9 +15,11 @@ everything but letters and digits removed, so `--farm` takes the name as the
 game spells it and, failing that, the name as it appears in the folder. Every
 other slot is left alone, in `--check`, in a plain send and in `--watch` alike.
 
-`--watch` is the way to play: start it before a session and every save reaches
-Hermes within one poll of the file changing, which is far quicker than cron's
-one minute floor and costs nothing between saves.
+`--watch` is the way to play: start it before a session and a save is on its way
+the moment the game finishes writing it. It watches the save file with `entr`,
+so nothing polls between saves; where `entr` is not installed (brew install
+entr, apt install entr) it polls every SECONDS instead, and says which of the
+two it is doing. Either way it beats cron's one minute floor.
 
 The other end is the `stardew-save` webhook route in the Hermes Stardew setup,
 which stores the save for the farm digest. The secret is read from
@@ -46,7 +48,9 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
 import signal
+import subprocess
 import sys
 import time
 import urllib.request
@@ -192,6 +196,11 @@ def save_state(state):
     os.replace(STATE_FILE + ".tmp", STATE_FILE)
 
 
+def already_sent(state, path, mtime):
+    """Whether the state file records this version of this save as sent."""
+    return state.get("path") == path and state.get("mtime") == mtime
+
+
 def post(env, payload):
     """POST one save with a Standard Webhooks signature (HMAC over id.ts.body)."""
     body = json.dumps(payload, separators=(",", ":")).encode()
@@ -232,7 +241,7 @@ def check(farm=None):
     print("size:  {} bytes".format(size))
     print("saved: " + datetime.datetime.fromtimestamp(mtime).isoformat())
     state = load_state()
-    if state.get("path") == path and state.get("mtime") == mtime:
+    if already_sent(state, path, mtime):
         print("state: already sent")
     else:
         print("state: not sent since this file was written")
@@ -267,7 +276,7 @@ def send(farm, force):
         return 1
     path, slot, mtime, size, name = save
     state = load_state()
-    if not force and state.get("path") == path and state.get("mtime") == mtime:
+    if not force and already_sent(state, path, mtime):
         print("unchanged since the last send: " + slot)
         return 0
 
@@ -306,30 +315,94 @@ def send(farm, force):
     return 0
 
 
+def missing_save(farm, reported):
+    """Say once why there is nothing to watch, and return what was said."""
+    if farm is not None:
+        message = "no save for farm " + farm + "; slots found:"
+        message += "\n" + "\n".join(describe_farms())
+    else:
+        message = "no save found; looked in " + ", ".join(save_roots())
+    if message != reported:
+        print(message)
+    return message
+
+
+def watcher(farm):
+    """The entr command that sends one save per change, or None without entr.
+
+    entr waits for the file to change before it runs anything (-p), runs the
+    utility once and exits (-z). Running this script plainly is the send, so
+    the state file keeps it to one post per save.
+    """
+    entr = shutil.which("entr")
+    if entr is None:
+        return None
+    command = [entr, "-n", "-p", "-z", sys.executable, os.path.abspath(__file__)]
+    if farm is not None:
+        command += ["--farm", farm]
+    return command
+
+
 def watch(seconds, farm):
-    """Poll the save file and send each new one, so a night's play arrives as it happens."""
-    print("watching for a new save every {}s; ctrl-c to stop".format(seconds))
+    """Send each new save as the game writes it, with entr watching the file."""
+    child = None
 
     def stop(signum, frame):
+        # A stopped watch stops its watcher, or entr outlives the script.
+        if child is not None and child.poll() is None:
+            child.terminate()
         raise SystemExit(0)
 
     # SIGTERM is what a service manager sends on stop; treat it like ctrl-c.
     signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    command = watcher(farm)
+    if command is None:
+        print("entr not found, polling every {}s; ctrl-c to stop".format(seconds))
+        return watch_poll(seconds, farm)
+    print("watching for a new save with entr; ctrl-c to stop")
+
+    reported = None
+    shown = None
+    while True:
+        save = newest_save(farm)
+        if save is None:
+            reported = missing_save(farm, reported)
+            shown = None
+            time.sleep(seconds)
+            continue
+        reported = None
+        path, _, mtime, _, _ = save
+        if path != shown:
+            print("watching " + path)
+            shown = path
+        if not already_sent(load_state(), path, mtime):
+            # Send what is here, and wait out a failed post, rather than leave
+            # the retry to the next time the file changes.
+            if send(farm, force=False) != 0:
+                time.sleep(seconds)
+            continue
+        # entr stops after one run, so the watch is re-armed here. A save that
+        # lands between one run and the next is sent by the check above.
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, text=True)
+        child.stdin.write(path + "\n")
+        child.stdin.close()
+        status = child.wait()
+        child = None
+        if status != 0:
+            time.sleep(seconds)
+
+
+def watch_poll(seconds, farm):
+    """Poll the save file and send each new one, for a machine without entr."""
     sent_key = None
     reported = None
     try:
         while True:
             save = newest_save(farm)
             if save is None:
-                # The game may not have written a save yet; say so once, then wait.
-                if farm is not None:
-                    message = "no save for farm " + farm + "; slots found:"
-                    message += "\n" + "\n".join(describe_farms())
-                else:
-                    message = "no save found; looked in " + ", ".join(save_roots())
-                if message != reported:
-                    print(message)
-                    reported = message
+                reported = missing_save(farm, reported)
             else:
                 key = (save[0], save[2])
                 # Only a successful send advances the mark, so a failed post is
