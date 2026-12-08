@@ -299,7 +299,7 @@ def send(farm, force):
     if not 200 <= status < 300:
         print("{} status={} {}".format(datetime.datetime.now().isoformat(), status, body))
         return 1
-    save_state({"path": path, "mtime": stat.st_mtime, "size": stat.st_size,
+    save_state({"path": path, "mtime": mtime, "size": size,
                 "sha256": payload["sha256"], "sent_at": payload["saved_at"]})
     print("{} sent {} ({} bytes raw, {} as gzip)".format(
         payload["saved_at"], slot, len(data), len(payload["save_gzip_b64"])))
