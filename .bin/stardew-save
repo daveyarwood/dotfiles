@@ -7,6 +7,11 @@ the record of the last successful post and stays quiet when it matches.
 
   --check   list the saves found and say which is newest, post nothing
   --force   send even when the file has not changed
+  --watch [SECONDS]  keep running and send each new save, default 20 seconds
+
+`--watch` is the way to play: start it before a session and every save reaches
+Hermes within one poll of the file changing, which is far quicker than cron's
+one minute floor and costs nothing between saves.
 
 The other end is the `stardew-save` webhook route in the Hermes Stardew setup,
 which stores the save for the farm digest. The secret is read from
@@ -32,6 +37,7 @@ import hashlib
 import hmac
 import json
 import os
+import signal
 import sys
 import time
 import urllib.request
@@ -40,6 +46,7 @@ import uuid
 ENV_FILE = os.path.expanduser("~/.config/stardew-save/env")
 STATE_FILE = os.path.expanduser("~/.config/stardew-save/state.json")
 POST_TIMEOUT = 60
+WATCH_SECONDS = 20
 
 # Where the game keeps saves, per platform and per launcher. The first entry is
 # the plain install path on both Linux and macOS.
@@ -200,8 +207,46 @@ def send(force):
     return 0
 
 
+def watch(seconds):
+    """Poll the save file and send each new one, so a night's play arrives as it happens."""
+    print("watching for a new save every {}s; ctrl-c to stop".format(seconds))
+
+    def stop(signum, frame):
+        raise SystemExit(0)
+
+    # SIGTERM is what a service manager sends on stop; treat it like ctrl-c.
+    signal.signal(signal.SIGTERM, stop)
+    sent_key = None
+    reported_roots = None
+    try:
+        while True:
+            path, slot, roots = newest_save()
+            if path is None:
+                # The game may not have written a save yet; say so once, then wait.
+                if roots != reported_roots:
+                    print("no save found; looked in " + ", ".join(roots))
+                    reported_roots = roots
+            else:
+                stat = os.stat(path)
+                key = (path, stat.st_mtime)
+                # Only a successful send advances the mark, so a failed post is
+                # retried on the next poll instead of being skipped for the night.
+                if key != sent_key and send(force=False) == 0:
+                    sent_key = key
+            time.sleep(seconds)
+    except KeyboardInterrupt:
+        print("stopped")
+        return 0
+
+
 if __name__ == "__main__":
     arguments = sys.argv[1:]
     if "--check" in arguments:
         sys.exit(check())
+    if "--watch" in arguments:
+        index = arguments.index("--watch")
+        interval = WATCH_SECONDS
+        if index + 1 < len(arguments) and arguments[index + 1].isdigit():
+            interval = max(5, int(arguments[index + 1]))
+        sys.exit(watch(interval))
     sys.exit(send(force="--force" in arguments))
