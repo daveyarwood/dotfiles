@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""Send the newest Stardew Valley save to the farm advisor.
+
+The game writes one save file per slot when the day ends, so an unchanged file
+means nothing has happened since the last send. This compares the file against
+the record of the last successful post and stays quiet when it matches.
+
+  --check   list the saves found and say which is newest, post nothing
+  --force   send even when the file has not changed
+  --watch [SECONDS]  keep running and send each new save as the file changes
+  --farm NAME  only the slot whose farm is NAME, when the machine holds several
+
+A machine can hold several farms. The slot folder is the farm name with
+everything but letters and digits removed, so `--farm` takes the name as the
+game spells it and, failing that, the name as it appears in the folder. Every
+other slot is left alone, in `--check`, in a plain send and in `--watch` alike.
+
+`--watch` is the way to play: start it before a session and a save is on its way
+the moment the game finishes writing it. It watches the save file with `entr`,
+so nothing polls between saves; where `entr` is not installed (brew install
+entr, apt install entr) it polls every SECONDS instead, and says which of the
+two it is doing. Either way it beats cron's one minute floor.
+
+The other end is the `stardew-save` webhook route in the Hermes Stardew setup,
+which stores the save for the farm digest. The secret is read from
+~/.config/stardew-save/env, which is not in this repo:
+
+    STARDEW_SAVE_URL=https://<dashboard host>/webhooks/stardew-save
+    STARDEW_SAVE_SECRET=<the route secret>
+
+Saves are XML. The game writes a UTF-8 BOM at the front and some platforms
+write the same XML through a zlib stream, so the send accepts both shapes. They
+live under ~/.config/StardewValley/Saves on Linux and macOS,
+with the flatpak, snap and Steam compat copies checked as well, and under
+%APPDATA%\\StardewValley\\Saves on Windows. In multiplayer only the host's machine
+has the save, so a machine with no save in it is a normal result and the check
+says so rather than failing.
+
+Usage: stardew-save [--check|--force] [--farm NAME]
+       stardew-save --watch [SECONDS] [--farm NAME]
+"""
+
+import base64
+import datetime
+import glob
+import gzip
+import hashlib
+import hmac
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ElementTree
+import zlib
+
+ENV_FILE = os.path.expanduser("~/.config/stardew-save/env")
+STATE_FILE = os.path.expanduser("~/.config/stardew-save/state.json")
+POST_TIMEOUT = 60
+WATCH_SECONDS = 20
+
+# Where the game keeps saves, per platform and per launcher. The first entry is
+# the plain install path on both Linux and macOS.
+SAVE_ROOTS = (
+    "~/.config/StardewValley/Saves",
+    "~/.var/app/com.valvesoftware.Steam/.config/StardewValley/Saves",
+    "~/snap/stardew-valley/common/.config/StardewValley/Saves",
+    "~/.var/app/com.heroicgameslauncher.hgl/config/StardewValley/Saves",
+    "~/.local/share/Steam/steamapps/compatdata/413150/pfx/drive_c/users/steamuser/"
+    "AppData/Roaming/StardewValley/Saves",
+)
+
+
+def save_roots():
+    """Every save directory on this machine, with a caller-supplied override."""
+    override = os.environ.get("STARDEW_SAVES_DIR")
+    if override:
+        return [os.path.expanduser(override)]
+    roots = [os.path.expanduser(root) for root in SAVE_ROOTS]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        roots.insert(0, os.path.join(appdata, "StardewValley", "Saves"))
+    return roots
+
+
+def folder_name(name):
+    """The save folder name the game gives a farm: only letters and digits stay."""
+    return "".join(character for character in name if character.isalnum())
+
+
+def farm_name(folder):
+    """The farm name for a slot, read from SaveGameInfo or the save file."""
+    for name in ("SaveGameInfo", os.path.basename(folder)):
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            root = ElementTree.parse(path).getroot()
+        except (ElementTree.ParseError, OSError):
+            continue
+        for element in root.iter():
+            if element.tag.rsplit("}", 1)[-1].lower() == "farmname":
+                return (element.text or "").strip()
+    return None
+
+
+def slots():
+    """Every save on this machine: (path, slot, mtime, size, farm)."""
+    found = []
+    for root in save_roots():
+        if not os.path.isdir(root):
+            continue
+        # One folder per slot, named <Farmer>_<id>, holding <Farmer>_<id> and
+        # SaveGameInfo. The extensionless file is the save.
+        for folder in sorted(glob.glob(os.path.join(root, "*"))):
+            if not os.path.isdir(folder):
+                continue
+            slot = os.path.basename(folder)
+            path = os.path.join(folder, slot)
+            if not os.path.isfile(path):
+                continue
+            stat = os.stat(path)
+            found.append((path, slot, stat.st_mtime, stat.st_size, farm_name(folder)))
+    return found
+
+
+def farm_matches(name, farm, folder=False):
+    """Whether a slot's farm name is the one asked for.
+
+    With folder set, the comparison uses the alphanumeric-only form the game
+    puts in the save folder, so `--farm fazendinha` finds a farm named
+    `fazendinha<`.
+    """
+    if name is None:
+        return False
+    if folder:
+        wanted = folder_name(farm)
+        return bool(wanted) and folder_name(name) == wanted
+    return name == farm
+
+
+def newest_save(farm=None):
+    """The newest save, of one farm if asked, or None.
+
+    The exact name is tried first; if nothing carries it, the folder form is
+    tried so a name with punctuation still matches the folder on disk.
+    """
+    found = slots()
+    if farm is not None:
+        matches = [entry for entry in found if farm_matches(entry[4], farm)]
+        if not matches:
+            matches = [entry for entry in found if farm_matches(entry[4], farm, folder=True)]
+        found = matches
+    if not found:
+        return None
+    return max(found, key=lambda entry: entry[2])
+
+
+def describe_farms():
+    """The farms on this machine, for a name that matched none of them."""
+    lines = []
+    for path, slot, mtime, size, name in slots():
+        lines.append("  {}  ({})".format(slot, name or "farm name unreadable"))
+    return lines
+
+
+def load_env():
+    env = {}
+    with open(ENV_FILE) as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            env[key.strip()] = value.strip().strip('"').strip("'")
+    return env
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as handle:
+            state = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    with open(STATE_FILE + ".tmp", "w") as handle:
+        json.dump(state, handle, indent=1)
+    os.replace(STATE_FILE + ".tmp", STATE_FILE)
+
+
+def already_sent(state, path, mtime):
+    """Whether the state file records this version of this save as sent."""
+    return state.get("path") == path and state.get("mtime") == mtime
+
+
+def post(env, payload):
+    """POST one save with a Standard Webhooks signature (HMAC over id.ts.body)."""
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    message_id = uuid.uuid4().hex
+    timestamp = str(int(time.time()))
+    signed = "{}.{}.".format(message_id, timestamp).encode() + body
+    signature = base64.b64encode(
+        hmac.new(env.get("STARDEW_SAVE_SECRET", "").encode(), signed,
+                 hashlib.sha256).digest()).decode()
+    request = urllib.request.Request(env["STARDEW_SAVE_URL"], data=body, headers={
+        "Content-Type": "application/json",
+        "webhook-id": message_id,
+        "webhook-timestamp": timestamp,
+        "webhook-signature": "v1," + signature,
+        "User-Agent": "stardew-save/1.0",
+    })
+    with urllib.request.urlopen(request, timeout=POST_TIMEOUT) as response:
+        return response.status, response.read().decode("utf-8", "replace")[:200]
+
+
+def check(farm=None):
+    save = newest_save(farm)
+    if save is None:
+        if farm is not None:
+            print("no save for farm {!r} on this machine. Slots found:".format(farm))
+            for line in describe_farms():
+                print(line)
+            return 1
+        print("no save found. Looked in:")
+        for root in save_roots():
+            print("  " + root)
+        print("In multiplayer only the host's machine has the save.")
+        return 1
+    path, slot, mtime, size, name = save
+    print("save:  " + path)
+    print("slot:  " + slot)
+    print("farm:  " + (name or "unreadable"))
+    print("size:  {} bytes".format(size))
+    print("saved: " + datetime.datetime.fromtimestamp(mtime).isoformat())
+    state = load_state()
+    if already_sent(state, path, mtime):
+        print("state: already sent")
+    else:
+        print("state: not sent since this file was written")
+    return 0
+
+
+def save_data(path):
+    """The save as the XML the game wrote, whatever wrapper the file has.
+
+    The game writes plain XML with a UTF-8 BOM, and some platforms write the
+    same XML through a zlib stream that starts with 0x78. Both load in the game;
+    both should reach Hermes as XML.
+    """
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if data[:1] == b"\x78":
+        data = zlib.decompress(data)
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    return data
+
+
+def send(farm, force):
+    save = newest_save(farm)
+    if save is None:
+        if farm is not None:
+            print("no save for farm " + farm + "; slots found:")
+            for line in describe_farms():
+                print(line)
+            return 1
+        print("no save found; looked in " + ", ".join(save_roots()))
+        return 1
+    path, slot, mtime, size, name = save
+    state = load_state()
+    if not force and already_sent(state, path, mtime):
+        print("unchanged since the last send: " + slot)
+        return 0
+
+    try:
+        data = save_data(path)
+    except (OSError, zlib.error):
+        print("not a readable save, refusing to send: " + path)
+        return 1
+    if not data.lstrip().startswith(b"<"):
+        print("not XML, refusing to send: " + path)
+        return 1
+
+    digest = hashlib.sha256(data).hexdigest()
+    # `touch` moves the mtime without changing a byte. The route drops such a
+    # file as a duplicate anyway, so the check here keeps the request off the
+    # wire too, and records the new mtime so the watcher stops noticing it.
+    if not force and state.get("path") == path and state.get("sha256") == digest:
+        print("same content as the last send: " + slot)
+        state.update({"mtime": mtime, "size": size})
+        save_state(state)
+        return 0
+
+    payload = {
+        "save_name": slot,
+        "farm": name,
+        "game_date": None,
+        "source": os.uname().nodename if hasattr(os, "uname") else "laptop",
+        "sha256": digest,
+        "bytes": len(data),
+        "saved_at": datetime.datetime.fromtimestamp(mtime).astimezone().isoformat(),
+        "save_gzip_b64": base64.b64encode(gzip.compress(data, 9)).decode(),
+    }
+    try:
+        status, body = post(load_env(), payload)
+    except Exception as exc:  # one line on failure, not a traceback
+        print("{} error: {}: {}".format(datetime.datetime.now().isoformat(),
+                                        type(exc).__name__, exc))
+        return 1
+    if not 200 <= status < 300:
+        print("{} status={} {}".format(datetime.datetime.now().isoformat(), status, body))
+        return 1
+    save_state({"path": path, "mtime": mtime, "size": size,
+                "sha256": payload["sha256"], "sent_at": payload["saved_at"]})
+    print("{} sent {} ({} bytes raw, {} as gzip)".format(
+        payload["saved_at"], slot, len(data), len(payload["save_gzip_b64"])))
+    return 0
+
+
+def missing_save(farm, reported):
+    """Say once why there is nothing to watch, and return what was said."""
+    if farm is not None:
+        message = "no save for farm " + farm + "; slots found:"
+        message += "\n" + "\n".join(describe_farms())
+    else:
+        message = "no save found; looked in " + ", ".join(save_roots())
+    if message != reported:
+        print(message)
+    return message
+
+
+def watcher(farm):
+    """The entr command that sends one save per change, or None without entr.
+
+    entr waits for the file to change before it runs anything (-p), runs the
+    utility once and exits (-z). Running this script plainly is the send, so
+    the state file keeps it to one post per save.
+    """
+    entr = shutil.which("entr")
+    if entr is None:
+        return None
+    command = [entr, "-n", "-p", "-z", sys.executable, os.path.abspath(__file__)]
+    if farm is not None:
+        command += ["--farm", farm]
+    return command
+
+
+def watch(seconds, farm):
+    """Send each new save as the game writes it, with entr watching the file."""
+    child = None
+
+    def stop(signum, frame):
+        # A stopped watch stops its watcher, or entr outlives the script.
+        if child is not None and child.poll() is None:
+            child.terminate()
+        raise SystemExit(0)
+
+    # SIGTERM is what a service manager sends on stop; treat it like ctrl-c.
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    command = watcher(farm)
+    if command is None:
+        print("entr not found, polling every {}s; ctrl-c to stop".format(seconds))
+        return watch_poll(seconds, farm)
+    print("watching for a new save with entr; ctrl-c to stop")
+
+    reported = None
+    shown = None
+    while True:
+        save = newest_save(farm)
+        if save is None:
+            reported = missing_save(farm, reported)
+            shown = None
+            time.sleep(seconds)
+            continue
+        reported = None
+        path, _, mtime, _, _ = save
+        if path != shown:
+            print("watching " + path)
+            shown = path
+        if not already_sent(load_state(), path, mtime):
+            # Send what is here, and wait out a failed post, rather than leave
+            # the retry to the next time the file changes.
+            if send(farm, force=False) != 0:
+                time.sleep(seconds)
+            continue
+        # entr stops after one run, so the watch is re-armed here. A save that
+        # lands between one run and the next is sent by the check above.
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, text=True)
+        child.stdin.write(path + "\n")
+        child.stdin.close()
+        status = child.wait()
+        child = None
+        if status != 0:
+            time.sleep(seconds)
+
+
+def watch_poll(seconds, farm):
+    """Poll the save file and send each new one, for a machine without entr."""
+    sent_key = None
+    reported = None
+    try:
+        while True:
+            save = newest_save(farm)
+            if save is None:
+                reported = missing_save(farm, reported)
+            else:
+                key = (save[0], save[2])
+                # Only a successful send advances the mark, so a failed post is
+                # retried on the next poll instead of being skipped for the night.
+                if key != sent_key and send(farm, force=False) == 0:
+                    sent_key = key
+            time.sleep(seconds)
+    except KeyboardInterrupt:
+        print("stopped")
+        return 0
+
+
+if __name__ == "__main__":
+    arguments = sys.argv[1:]
+    farm = None
+    if "--farm" in arguments:
+        index = arguments.index("--farm")
+        if index + 1 >= len(arguments) or arguments[index + 1].startswith("--"):
+            sys.exit("--farm needs a farm name, as the save spells it, e.g. --farm fazendinha")
+        farm = arguments[index + 1]
+        del arguments[index:index + 2]
+    if "--check" in arguments:
+        sys.exit(check(farm))
+    if "--watch" in arguments:
+        index = arguments.index("--watch")
+        interval = WATCH_SECONDS
+        if index + 1 < len(arguments) and arguments[index + 1].isdigit():
+            interval = max(5, int(arguments[index + 1]))
+        sys.exit(watch(interval, farm))
+    sys.exit(send(farm, force="--force" in arguments))
