@@ -34,6 +34,13 @@ exactly where a personal preference or a "remember this" fact wants to be
 written, and here that means publishing it. Private material belongs in the
 project that owns it, behind whatever rules that project sets.
 
+## Lavish
+
+Before building a Lavish artifact, read `~/.dotfiles/.agents/lavish.md` and use
+its look: CC-29 Light on a dark canvas, Lora and Karla. Do not use the built-in
+`luxury` theme. When revising an artifact, edit a scratch copy and rename it
+over the live file once.
+
 ## Git and GitHub
 
 - **No agent attribution.** Do not add a `Co-Authored-By` trailer naming Claude
