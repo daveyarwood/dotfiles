@@ -24,6 +24,7 @@ Google Fonts.
 | Accent | `#68c2d3` |
 | Success | `#476b69` |
 | Warning | `#d3a068` |
+| Warm surface | `#ede19e` |
 | Error | `#b45252` |
 
 Body text clears 13:1 on the paper. Every semantic pairing clears 4.5:1. The
@@ -92,12 +93,65 @@ or the text will be the wrong colour on one of the two surfaces.
   .page-sub { color: var(--page-ink); opacity: 0.72; }
   .page-note { color: var(--page-ink); opacity: 0.6; }
   .page-rule { border-color: color-mix(in srgb, var(--page-ink) 22%, transparent); }
+
+  /* Small labels: a 30-40% tint of the semantic colour on paper, dark ink,
+     and a 1px border in the same colour family. Do not use a solid
+     saturated fill for a small label; it reads as a heavy block. */
+  .pill {
+    display: inline-flex; align-items: center; gap: 0.25rem;
+    padding: 0.18rem 0.62rem; border-radius: 999px;
+    font-size: 0.78rem; font-weight: 600; line-height: 1.3;
+    color: var(--color-base-content);
+    background: color-mix(in oklab, var(--pill) 36%, var(--color-base-100));
+    border: 1px solid color-mix(in oklab, var(--pill) 62%, transparent);
+  }
+  .badge.badge-soft { border: 1px solid transparent; }
+  .badge-error.badge-soft { border-color: color-mix(in oklab, var(--color-error) 55%, transparent); }
+  .badge-success.badge-soft { border-color: color-mix(in oklab, var(--color-success) 55%, transparent); }
+  .badge-primary.badge-soft { border-color: color-mix(in oklab, var(--color-primary) 55%, transparent); }
+
+  /* Alerts on the dark canvas: a light tinted card with dark ink. */
+  .alert-warm {
+    background: color-mix(in oklab, #ede19e 70%, #faf8ee);
+    color: #2e2b33;
+    border: 1px solid #d3a068;
+  }
+  .alert-cool {
+    background: color-mix(in oklab, #68c2d3 40%, #faf8ee);
+    color: #2e2b33;
+    border: 1px solid #3f72b8;
+  }
 </style>
 ```
 
 Set `<html data-theme="cc-light" data-shell="dark">`. Put prose on the canvas and
 cards on `bg-base-100`. A card gets its ink back from the shell rule, so body
 text inside it is dark on paper.
+
+## Components
+
+Small labels use a tint and a hairline, not a solid fill:
+
+```html
+<span class="pill" style="--pill: var(--color-primary)">Reclaim exit path</span>
+<span class="pill" style="--pill: var(--color-secondary)">planner design v1</span>
+<span class="badge badge-error badge-soft badge-sm">Reclaim</span>
+```
+
+The `.pill` recipe is a 36% tint of the semantic colour on paper, dark ink, and a
+1px border in the same family. Soft DaisyUI badges get a matching 1px outline
+from the rules above. Solid saturated fills are too heavy for a small label, and
+soft badges with no border look flat.
+
+Alerts on the canvas are light tinted cards with dark ink:
+
+```html
+<div role="alert" class="alert alert-warning alert-warm items-start">...</div>
+<div class="alert alert-info alert-cool text-sm items-start">...</div>
+```
+
+`alert-warm` uses the `#ede19e` warm surface. `alert-cool` uses a 40% cyan tint.
+Both keep dark ink and a semantic hairline.
 
 ## Editing
 
